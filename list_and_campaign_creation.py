@@ -1,0 +1,613 @@
+"""
+HeyReach Campaign Pipeline
+==========================
+Входной CSV формат (поля из getConversationsV2 + гео-обогащение):
+  sender_id, sender_name, lead_linkedin_url, lead_linkedin_id,
+  lead_first_name, lead_last_name, lead_position, lead_location,
+  lead_company, lead_headline, lead_email, conversation_id,
+  last_message_at, last_message_text, last_message_sender,
+  total_messages, messages_text, country_code, country_name,
+  region, city, location_status
+
+.env:
+  HEYREACH_API_KEY   = ваш API ключ
+  LINKEDIN_ACCOUNTS  = [{"id":54513,"name":"Alexander Kulesh"}]
+"""
+
+import os
+import sys
+import time
+import json
+import logging
+import requests
+import pandas as pd
+from datetime import datetime
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# ─────────────────────────────────────────────
+#  КОНФИГУРАЦИЯ
+# ─────────────────────────────────────────────
+
+def parse_linkedin_accounts(accounts_raw: str) -> list[dict]:
+    if not accounts_raw or not accounts_raw.strip():
+        return []
+
+    try:
+        accounts = json.loads(accounts_raw)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"Ошибка парсинга LINKEDIN_ACCOUNTS: {e}") from e
+
+    parsed = []
+    for acc in accounts:
+        if not isinstance(acc, dict):
+            continue
+        if "id" not in acc:
+            continue
+
+        try:
+            parsed.append({
+                "id": int(acc["id"]),
+                "name": str(acc.get("name", "")).strip(),
+            })
+        except (ValueError, TypeError):
+            continue
+
+    return parsed
+
+
+def load_config():
+    api_key = os.getenv("HEYREACH_API_KEY", "").strip()
+    if not api_key:
+        logging.error("❌ HEYREACH_API_KEY не найден в .env")
+        sys.exit(1)
+
+    accounts_raw = os.getenv("LINKEDIN_ACCOUNTS", "").strip()
+    accounts = parse_linkedin_accounts(accounts_raw)
+    account_ids = [acc["id"] for acc in accounts]
+
+    if not account_ids:
+        logging.error("❌ LINKEDIN_ACCOUNTS не найден или пуст в .env")
+        sys.exit(1)
+
+    return api_key, account_ids
+
+
+def load_linkedin_accounts() -> list[dict]:
+    accounts_raw = os.getenv("LINKEDIN_ACCOUNTS", "").strip()
+    try:
+        return parse_linkedin_accounts(accounts_raw)
+    except ValueError as e:
+        log.warning(str(e))
+        return []
+
+
+API_KEY, ACCOUNT_IDS = load_config()
+
+BASE_URL  = "https://api.heyreach.io/api/public"
+CSV_PATH  = "filtered_leads.csv"
+
+_TS           = datetime.now().strftime("%Y-%m-%d %H:%M")
+CAMPAIGN_NAME = f"Auto Campaign — {_TS}"
+LIST_NAME     = f"Auto List — {_TS}"
+
+# ── Тексты sequence ───────────────────────────────────────────────────────────
+# Персонализация: {FIRST_NAME} (не {{firstName}})
+# fallbackMessage обязателен когда используется {FIRST_NAME}
+
+MSG_1      = "Hi {FIRST_NAME}, I came across your profile and would love to connect!"
+MSG_1_FB   = "Hi there, I came across your profile and would love to connect!"
+
+MSG_2      = "Hi {FIRST_NAME}, thanks for connecting! Would love to explore how we might work together."
+MSG_2_FB   = "Hi there, thanks for connecting! Would love to explore how we might work together."
+
+MSG_3      = "Hi {FIRST_NAME}, just following up in case my last message got buried!"
+MSG_3_FB   = "Hi there, just following up in case my last message got buried!"
+
+# ── Расписание ────────────────────────────────────────────────────────────────
+SCHEDULE_TIMEZONE = "Europe/Amsterdam"
+SCHEDULE_START    = "09:00:00"
+SCHEDULE_END      = "18:00:00"
+
+# ─────────────────────────────────────────────
+#  Логирование
+# ─────────────────────────────────────────────
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(message)s",
+    handlers=[logging.StreamHandler(sys.stdout)],
+)
+log = logging.getLogger(__name__)
+
+
+# ─────────────────────────────────────────────
+#  HTTP-клиент
+# ─────────────────────────────────────────────
+
+def check_list_details(list_id: int) -> None:
+    res = _get("/list/GetById", {"listId": list_id})
+    log.info(f"📋 Полный ответ GetById:\n{json.dumps(res, indent=2, ensure_ascii=False)}")
+    lst_type = res.get("type") or res.get("listType") or "UNKNOWN"
+    log.info(f"  → Type: {lst_type} (должен быть USER_LIST или аналог)")
+
+def _headers() -> dict:
+    return {"X-API-KEY": API_KEY, "Content-Type": "application/json"}
+
+def _post(path: str, body: dict, retries: int = 3) -> dict:
+    url = f"{BASE_URL}{path}"
+    last_err = None
+    for attempt in range(1, retries + 1):
+        try:
+            r = requests.post(url, headers=_headers(), json=body, timeout=30, allow_redirects=False)
+            
+            if r.status_code in (301, 302, 303, 307, 308):
+                new_url = r.headers.get("Location")
+                log.warning(f"Редирект {r.status_code} → {new_url}. Повторяем по новому URL")
+                r = requests.post(new_url, headers=_headers(), json=body, timeout=30, allow_redirects=False)
+
+            if r.status_code == 429:
+                wait = int(r.headers.get("Retry-After", 15))
+                log.warning(f"Rate limit — ждём {wait}s (попытка {attempt})")
+                time.sleep(wait)
+                continue
+            if not r.ok:
+                log.error(f"API {r.status_code} {path}: {r.text[:800]}")
+                raise requests.HTTPError(f"{r.status_code}", response=r)
+            return r.json() if r.content else {}
+        except requests.HTTPError as e:
+            last_err = e
+            if attempt < retries: time.sleep(2 ** attempt)
+            else: raise
+        except requests.RequestException as e:
+            last_err = e
+            if attempt < retries: time.sleep(2 ** attempt)
+            else: raise
+    raise RuntimeError(f"Запрос {path} провалился после {retries} попыток") from last_err
+
+
+def _get(path: str, params: dict = None) -> dict:
+    url = f"{BASE_URL}{path}"
+    r = requests.get(url, headers=_headers(), params=params, timeout=30)
+    if not r.ok:
+        log.error(f"API {r.status_code} {path}: {r.text[:800]}")
+        r.raise_for_status()
+    return r.json() if r.content else {}
+
+
+# ─────────────────────────────────────────────
+#  Шаг 1 — Чтение CSV
+# ─────────────────────────────────────────────
+
+def _val(row: pd.Series, *cols: str) -> str | None:
+    for col in cols:
+        if col in row.index and pd.notna(row[col]) and str(row[col]).strip():
+            return str(row[col]).strip()
+    return None
+
+
+def normalize_linkedin_url(url: str) -> str | None:
+    if not url: return None
+    url = url.strip().rstrip("/")
+    if not url.startswith("https://"):
+        url = "https://" + url.lstrip("http://")
+    if "linkedin.com/in/" not in url:
+        return None
+    if "www.linkedin.com" not in url:
+        url = url.replace("linkedin.com", "www.linkedin.com")
+    return url + "/"
+
+
+def row_to_lead(row: pd.Series) -> dict | None:
+    raw_url = _val(row, "lead_linkedin_url")
+    url = normalize_linkedin_url(raw_url)
+    if not url:
+        log.warning(f"Пропускаем — невалидный URL: {raw_url}")
+        return None
+
+    lead = {"profileUrl": url}
+
+    optional = {
+        "firstName":    _val(row, "lead_first_name"),
+        "lastName":     _val(row, "lead_last_name"),
+        "position":     _val(row, "lead_position"),
+        "companyName":  _val(row, "lead_company"),
+        "emailAddress": _val(row, "lead_email"),
+        "location":     ", ".join(p for p in [_val(row, "city"), _val(row, "region"), _val(row, "country_name")] if p) or _val(row, "lead_location") or None,
+    }
+    for k, v in optional.items():
+        if v:
+            lead[k] = v
+
+    return lead
+
+
+def load_leads_from_csv(path: str) -> list[dict]:
+    if not os.path.exists(path):
+        log.error(f"❌ CSV не найден: {path}")
+        sys.exit(1)
+
+    df = pd.read_csv(path, encoding="utf-8-sig")
+    df.columns = df.columns.str.strip().str.lower()
+    log.info(f"CSV: {len(df)} строк | колонки: {list(df.columns)}")
+
+    leads, skipped = [], 0
+    for _, row in df.iterrows():
+        lead = row_to_lead(row)
+        if lead:
+            leads.append(lead)
+        else:
+            skipped += 1
+
+    log.info(f"Готово к загрузке: {len(leads)} лидов (пропущено: {skipped})")
+    return leads
+
+
+# ─────────────────────────────────────────────
+#  Шаг 2 — CreateEmptyList
+# ─────────────────────────────────────────────
+
+def create_empty_list(name: str) -> int:
+    log.info(f"CreateEmptyList: '{name}'")
+    res = _post("/list/CreateEmptyList", {"name": name, "type": "USER_LIST"})
+    list_id = res.get("listId") or res.get("id") or res.get("Id")
+    if not list_id:
+        raise ValueError(f"Нет listId в ответе: {res}")
+    log.info(f"  → listId = {list_id}")
+    return int(list_id)
+
+
+# ─────────────────────────────────────────────
+#  Шаг 3 — AddLeadsToList
+# ─────────────────────────────────────────────
+
+def add_leads_to_list(list_id: int, leads: list[dict], batch_size: int = 100) -> None:
+    total = len(leads)
+    log.info(f"AddLeadsToList: {total} лидов → listId={list_id}")
+    
+    if leads:
+        log.info(f"📤 Пример payload первого лида: {json.dumps(leads[0], ensure_ascii=False)}")
+        
+    for i in range(0, total, batch_size):
+        batch = leads[i : i + batch_size]
+        res = _post("/list/AddLeadsToList", {"listId": list_id, "leads": batch})
+        
+        added = res if isinstance(res, int) else res.get("successCount", res.get("added", 0))
+        log.info(f"  📦 Ответ API: {added} успешно добавлено")
+        if added == 0:
+            log.warning("  ⚠️ 0 лидов. Проверьте, что URL начинается с https://www.linkedin.com/in/ и заканчивается на /")
+        time.sleep(0.5)
+
+
+# ─────────────────────────────────────────────
+#  Шаг 4 — Create Campaign
+# ─────────────────────────────────────────────
+
+def create_campaign(name: str, list_id: int, account_ids: list[int]) -> int:
+    log.info(f"CreateCampaign: '{name}' | accounts={account_ids}")
+    res = _post("/campaign/Create", {
+        "name": name,
+        "linkedInUserListId": list_id,
+        "linkedInAccountIds": account_ids,
+        "excludeContactedFromOtherCampaigns": True,
+        "excludeHasOtherAccConversations": False,
+    })
+    campaign_id = res.get("campaignId") or res.get("id")
+    if not campaign_id:
+        raise ValueError(f"Нет campaignId в ответе: {res}")
+    log.info(f"  → campaignId = {campaign_id}")
+    return int(campaign_id)
+
+
+def update_campaign_settings(
+    campaign_id: int,
+    name: str,
+    list_id: int,
+    exclude_contacted_from_other_campaigns: bool = True,
+    exclude_has_other_acc_conversations: bool = False,
+    exclude_contacted_from_sender_in_other_campaign: bool = False,
+    exclude_list_id: int | None = None,
+) -> None:
+    """
+    Обновляет общие настройки кампании: имя, список лидов и опции исключения.
+    Нельзя вызывать на ACTIVE или COMPLETED кампаниях.
+    Если кампания была в SCHEDULED, она вернётся в DRAFT.
+    """
+    log.info(f"UpdateCampaignSettings: campaignId={campaign_id} | name='{name}'")
+    
+    body = {
+        "campaignId": campaign_id,
+        "name": name,
+        "linkedInUserListId": list_id,
+        "excludeContactedFromOtherCampaigns": exclude_contacted_from_other_campaigns,
+        "excludeHasOtherAccConversations": exclude_has_other_acc_conversations,
+        "excludeContactedFromSenderInOtherCampaign": exclude_contacted_from_sender_in_other_campaign,
+    }
+    
+    if exclude_list_id is not None:
+        body["excludeListId"] = exclude_list_id
+    
+    _post("/campaign/UpdateSettings", body)
+    log.info("  → настройки кампании обновлены ✓")
+
+
+# ─────────────────────────────────────────────
+#  Шаг 5 — UpdateSequence
+# ─────────────────────────────────────────────
+
+def _end(delay: int, unit: str) -> dict:
+    """END нода — delay и unit обязательны."""
+    return {"nodeType": "END", "actionDelay": delay, "actionDelayUnit": unit}
+
+
+def _message(text: str, fallback: str, delay: int, unit: str, conditional_node: dict, unconditional_node: dict) -> dict:
+    return {
+        "nodeType": "MESSAGE",
+        "actionDelay": delay,
+        "actionDelayUnit": unit,
+        "payload": {
+            "messages": [text],
+            "fallbackMessage": fallback,
+        },
+        "conditionalNode":   conditional_node,
+        "unconditionalNode": unconditional_node,
+    }
+
+
+def build_sequence() -> dict:
+    msg_3 = _message(
+        text=MSG_3, fallback=MSG_3_FB,
+        delay=3, unit="DAY",
+        conditional_node=_end(0, "HOUR"),
+        unconditional_node=_end(4, "DAY"),
+    )
+
+    msg_2 = _message(
+        text=MSG_2, fallback=MSG_2_FB,
+        delay=3, unit="DAY",
+        conditional_node=_end(0, "HOUR"),
+        unconditional_node=msg_3,
+    )
+
+    msg_1 = _message(
+        text=MSG_1, fallback=MSG_1_FB,
+        delay=3, unit="HOUR",
+        conditional_node=_end(0, "HOUR"),
+        unconditional_node=msg_2,
+    )
+
+    sequence = {
+        "nodeType": "CONNECTION_REQUEST",
+        "actionDelay": 0,
+        "actionDelayUnit": "HOUR",
+        "payload": {
+            "messages": [MSG_1],
+            "fallbackMessage": MSG_1_FB,
+            "toBeWithdrawnAfterDays": None,
+        },
+        "conditionalNode":   msg_1,
+        "unconditionalNode": _end(31, "DAY"),
+    }
+
+    log.info(f"Sequence:\n{json.dumps(sequence, indent=2, ensure_ascii=False)}")
+    return sequence
+
+
+def update_sequence(campaign_id: int, sequence: dict) -> None:
+    log.info(f"UpdateSequence: campaignId={campaign_id}")
+    _post("/campaign/UpdateSequence", {"campaignId": campaign_id, "sequence": sequence})
+    log.info("  → sequence обновлён ✓")
+
+
+# ─────────────────────────────────────────────
+#  Шаг 6 — UpdateSchedule
+# ─────────────────────────────────────────────
+
+def update_schedule(
+    campaign_id: int,
+    timezone: str = SCHEDULE_TIMEZONE,
+    start_time: str = SCHEDULE_START,
+    end_time: str = SCHEDULE_END,
+) -> None:
+    log.info(f"UpdateSchedule: campaignId={campaign_id} | {start_time}–{end_time} {timezone}")
+    _post("/campaign/UpdateSchedule", {
+        "campaignId": campaign_id,
+        "schedule": {
+            "dailyStartTime":   start_time,
+            "dailyEndTime":     end_time,
+            "timeZoneId":       timezone,
+            "enabledMonday":    True,
+            "enabledTuesday":   True,
+            "enabledWednesday": True,
+            "enabledThursday":  True,
+            "enabledFriday":    True,
+            "enabledSaturday":  False,
+            "enabledSunday":    False,
+        },
+    })
+    log.info("  → расписание обновлено ✓")
+
+
+def check_list_status(list_id: int) -> None:
+    """Показывает реальное распределение лидов в списке."""
+    res = _get(f"/list/GetById", {"listId": list_id})
+    stats = res.get("leadStats", {})
+    log.info(f"📊 Статус списка {list_id}:")
+    log.info(f"  Total: {stats.get('total', 0)} | Valid: {stats.get('valid', 0)} | "
+             f"Processing: {stats.get('processing', 0)} | Invalid: {stats.get('invalid', 0)} | "
+             f"Skipped: {stats.get('skipped', 0)}")
+
+
+# ─────────────────────────────────────────────
+#  Шаг 8 — AddLeadsToCampaignV2 (отложенный пуш)
+# ─────────────────────────────────────────────
+
+def add_leads_to_campaign_v2(campaign_id: int, leads: list[dict], batch_size: int = 100) -> None:
+    total = len(leads)
+    log.info(f"AddLeadsToCampaignV2: {total} лидов → campaignId={campaign_id}")
+    for i in range(0, total, batch_size):
+        batch = leads[i : i + batch_size]
+        _post("/campaign/AddLeadsToCampaignV2", {
+            "campaignId": campaign_id,
+            "leads": [{"profileUrl": l["profileUrl"]} for l in batch],
+        })
+        log.info(f"  → добавлено {min(i + batch_size, total)}/{total}")
+        time.sleep(0.5)
+
+
+# ─────────────────────────────────────────────
+#  MAIN PIPELINE
+# ─────────────────────────────────────────────
+
+def run_pipeline(csv_path: str = CSV_PATH, account_ids: list[int] | None = None) -> dict:
+    if account_ids is None:
+        account_ids = ACCOUNT_IDS
+
+    log.info("=" * 60)
+    log.info("HEYREACH CAMPAIGN PIPELINE STARTED")
+    log.info(f"Accounts: {account_ids} | CSV: {csv_path}")
+    log.info("=" * 60)
+
+    leads = load_leads_from_csv(csv_path)
+    if not leads:
+        log.error("Нет лидов. Проверьте CSV.")
+        sys.exit(1)
+
+    list_id = create_empty_list(LIST_NAME)
+    check_list_details(list_id)
+    add_leads_to_list(list_id, leads)
+    check_list_status(list_id)
+    
+    campaign_id = create_campaign(CAMPAIGN_NAME, list_id, account_ids)
+    
+    # 👈 НОВЫЙ ШАГ: обновляем настройки кампании
+    update_campaign_settings(
+        campaign_id=campaign_id,
+        name=CAMPAIGN_NAME,
+        list_id=list_id,
+        exclude_contacted_from_other_campaigns=True,   # пропускать лидов из других кампаний
+        exclude_has_other_acc_conversations=False,     # не пропускать лидов с диалогами от других аккаунтов
+        exclude_contacted_from_sender_in_other_campaign=False,
+    )
+    
+    update_sequence(campaign_id, build_sequence())
+    update_schedule(campaign_id)
+
+    log.info("=" * 60)
+    log.info(f"✅ DONE — campaignId={campaign_id} | listId={list_id} | leads={len(leads)}")
+    log.info("=" * 60)
+
+    result = {
+        "campaignId":   campaign_id,
+        "listId":       list_id,
+        "leadsCount":   len(leads),
+        "campaignName": CAMPAIGN_NAME,
+        "listName":     LIST_NAME,
+        "createdAt":    datetime.now().isoformat(),
+    }
+    with open("pipeline_result.json", "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=2, ensure_ascii=False)
+    log.info("Результат → pipeline_result.json")
+    return result
+
+
+def run_pipeline_custom(
+    csv_path: str,
+    campaign_name: str,
+    list_name: str,
+    msg1: str,
+    msg1_fb: str,
+    msg2: str,
+    msg2_fb: str,
+    msg3: str,
+    msg3_fb: str,
+    timezone: str,
+    start_time: str,
+    end_time: str,
+    exclude_contacted: bool,
+    exclude_other_acc: bool,
+    exclude_sender: bool,
+    account_ids: list[int] | None = None,
+) -> dict:
+    global CAMPAIGN_NAME, LIST_NAME, MSG_1, MSG_1_FB, MSG_2, MSG_2_FB, MSG_3, MSG_3_FB, SCHEDULE_TIMEZONE, SCHEDULE_START, SCHEDULE_END
+    
+    # Временно переопределяем глобалы
+    old_campaign_name = CAMPAIGN_NAME
+    old_list_name = LIST_NAME
+    old_msg1 = MSG_1
+    old_msg1_fb = MSG_1_FB
+    old_msg2 = MSG_2
+    old_msg2_fb = MSG_2_FB
+    old_msg3 = MSG_3
+    old_msg3_fb = MSG_3_FB
+    old_timezone = SCHEDULE_TIMEZONE
+    old_start = SCHEDULE_START
+    old_end = SCHEDULE_END
+    
+    CAMPAIGN_NAME = campaign_name
+    LIST_NAME = list_name
+    MSG_1 = msg1
+    MSG_1_FB = msg1_fb
+    MSG_2 = msg2
+    MSG_2_FB = msg2_fb
+    MSG_3 = msg3
+    MSG_3_FB = msg3_fb
+    SCHEDULE_TIMEZONE = timezone
+    SCHEDULE_START = start_time
+    SCHEDULE_END = end_time
+    
+    try:
+        result = run_pipeline(csv_path, account_ids=account_ids)
+        # Обновляем настройки кампании с кастомными
+        update_campaign_settings(
+            campaign_id=result['campaignId'],
+            name=campaign_name,
+            list_id=result['listId'],
+            exclude_contacted_from_other_campaigns=exclude_contacted,
+            exclude_has_other_acc_conversations=exclude_other_acc,
+            exclude_contacted_from_sender_in_other_campaign=exclude_sender,
+        )
+        return result
+    finally:
+        # Восстанавливаем глобалы
+        CAMPAIGN_NAME = old_campaign_name
+        LIST_NAME = old_list_name
+        MSG_1 = old_msg1
+        MSG_1_FB = old_msg1_fb
+        MSG_2 = old_msg2
+        MSG_2_FB = old_msg2_fb
+        MSG_3 = old_msg3
+        MSG_3_FB = old_msg3_fb
+        SCHEDULE_TIMEZONE = old_timezone
+        SCHEDULE_START = old_start
+        SCHEDULE_END = old_end
+    leads = load_leads_from_csv(csv_path)
+    add_leads_to_campaign_v2(campaign_id, leads)
+    log.info(f"✅ {len(leads)} лидов добавлено в кампанию {campaign_id}")
+
+
+# ─────────────────────────────────────────────
+#  Entry point
+# ─────────────────────────────────────────────
+
+if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description="HeyReach Campaign Pipeline")
+    parser.add_argument("--csv", default=CSV_PATH, help="Путь к CSV")
+    parser.add_argument("--push-only", type=int, default=0, metavar="CAMPAIGN_ID",
+                        help="Пушнуть лидов в активную кампанию (шаг 8)")
+    parser.add_argument("--campaign-name", default=None, help="Название кампании")
+    parser.add_argument("--list-name",     default=None, help="Название списка")
+    args = parser.parse_args()
+
+    if args.campaign_name:
+        CAMPAIGN_NAME = args.campaign_name
+    if args.list_name:
+        LIST_NAME = args.list_name
+
+    if args.push_only:
+        push_new_leads(args.push_only, args.csv)
+    else:
+        run_pipeline(args.csv)
