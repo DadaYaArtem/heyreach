@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Union
 
 import httpx
-from dotenv import load_dotenv
+import toml
 
 # ================= CONFIG =================
 BASE_URL = "https://api.heyreach.io/api/public"
@@ -36,30 +36,29 @@ MAX_PAGES = 500  # Safety limit per account
 
 
 def load_env_config() -> tuple[str, List[Dict[str, Any]]]:
-    """Load API key and LinkedIn accounts from .env"""
-    load_dotenv()
-    
-    api_key = os.getenv("HEYREACH_API_KEY")
+    """Load API key and LinkedIn accounts from TOML config"""
+    # Try secrets.toml first (for Streamlit Cloud), then config.toml
+    secrets_path = Path(".streamlit/secrets.toml")
+    config_path = Path("config.toml")
+    config_file = secrets_path if secrets_path.exists() else config_path
+
+    if not config_file.exists():
+        raise SystemExit(f"❌ TOML config not found: {config_file}")
+
+    with open(config_file, "r", encoding="utf-8") as f:
+        config = toml.load(f)
+
+    api_key = config.get("heyreach_api_key", "").strip()
     if not api_key:
-        raise SystemExit("❌ HEYREACH_API_KEY not found in .env or environment")
-    
-    raw_accounts = os.getenv("LINKEDIN_ACCOUNTS", "[]")
-    
-    # 🔧 Robust JSON parsing: handle single quotes, trailing commas, etc.
-    try:
-        # Try standard JSON first
-        accounts = json.loads(raw_accounts)
-    except json.JSONDecodeError:
-        # Fallback: try to fix common issues
-        fixed = raw_accounts.replace("'", '"').replace(",]", "]").replace(",}", "}")
-        try:
-            accounts = json.loads(fixed)
-        except json.JSONDecodeError as e:
-            raise SystemExit(f"❌ Failed to parse LINKEDIN_ACCOUNTS: {e}\nRaw: {raw_accounts[:200]}")
-    
+        raise SystemExit(f"❌ heyreach_api_key not found in {config_file}")
+
+    accounts = config.get("linkedin_accounts", [])
+    if not accounts:
+        raise SystemExit(f"❌ linkedin_accounts not found or empty in {config_file}")
+
     if not isinstance(accounts, list):
-        raise SystemExit(f"❌ LINKEDIN_ACCOUNTS must be a JSON list, got {type(accounts)}")
-    
+        raise SystemExit(f"❌ linkedin_accounts must be a list, got {type(accounts)}")
+
     # Validate structure
     valid_accounts = []
     for acc in accounts:
@@ -67,10 +66,10 @@ def load_env_config() -> tuple[str, List[Dict[str, Any]]]:
             valid_accounts.append(acc)
         else:
             print(f"⚠️ Skipping invalid account entry: {acc}")
-    
+
     if not valid_accounts:
-        raise SystemExit("❌ No valid accounts found in LINKEDIN_ACCOUNTS")
-    
+        raise SystemExit("❌ No valid accounts found in linkedin_accounts")
+
     return api_key, valid_accounts
 
 

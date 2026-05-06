@@ -174,12 +174,16 @@ class LocationNormalizer:
             Path(path).write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def _tokenize(self, text: str) -> List[str]:
+        if not isinstance(text, str):
+            return []
         text = re.sub(r"[^a-zA-Z0-9\s,./\-]", "", text)
         tokens = re.split(r"[,\./\-]+", text)
         return [t.strip().lower() for t in tokens if t.strip()]
 
     def _clean_geo_query(self, query: str) -> str:
         """Удаляем стоп-слова из запроса к GeoNames"""
+        if not isinstance(query, str):
+            return ""
         cleaned = query.lower()
         for pattern in GEO_QUERY_CLEANUP:
             cleaned = re.sub(pattern, ' ', cleaned, flags=re.I)
@@ -207,6 +211,8 @@ class LocationNormalizer:
         return True
 
     def normalize_local(self, raw: str) -> Optional[Dict]:
+        if not isinstance(raw, str):
+            return None
         tokens = self._tokenize(raw)
         if not tokens:
             return None
@@ -260,9 +266,9 @@ class LocationNormalizer:
 
     def normalize_geo(self, raw: str) -> Dict:
         """Минималистичный запрос к GeoNames без сложной валидации"""
-        if not self.geonames_username:
+        if not self.geonames_username or not isinstance(raw, str):
             return {"country_code": "", "country_name": "", "region": "", "city": ""}
-            
+
         cache_key = raw.lower().strip()
         if cache_key in self.geo_cache:
             return self.geo_cache[cache_key]
@@ -309,7 +315,7 @@ class LocationNormalizer:
         return self.geo_cache[cache_key]
 
     def normalize(self, raw: str) -> Dict:
-        if not raw or not raw.strip():
+        if not raw or not isinstance(raw, str) or not raw.strip():
             return {"country_code": "", "country_name": "", "region": "", "city": "", "status": "empty"}
             
         raw_clean = raw.strip()

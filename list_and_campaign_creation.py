@@ -371,41 +371,72 @@ def _message(text: str, fallback: str, delay: int, unit: str, conditional_node: 
 
 
 def build_sequence() -> dict:
-    msg_3 = _message(
-        text=MSG_3, fallback=MSG_3_FB,
-        delay=3, unit="DAY",
-        conditional_node=_end(0, "HOUR"),
-        unconditional_node=_end(4, "DAY"),
-    )
+    # Собираем только непустые сообщения в порядке приоритета
+    messages = []
+    if MSG_1.strip():
+        messages.append(("MSG_1", MSG_1, MSG_1_FB, 3, "HOUR"))
+    if MSG_2.strip():
+        messages.append(("MSG_2", MSG_2, MSG_2_FB, 3, "DAY"))
+    if MSG_3.strip():
+        messages.append(("MSG_3", MSG_3, MSG_3_FB, 3, "DAY"))
 
-    msg_2 = _message(
-        text=MSG_2, fallback=MSG_2_FB,
-        delay=3, unit="DAY",
-        conditional_node=_end(0, "HOUR"),
-        unconditional_node=msg_3,
-    )
+    # Если нет сообщений, создаем простую sequence только с connection request
+    if not messages:
+        sequence = {
+            "nodeType": "CONNECTION_REQUEST",
+            "actionDelay": 0,
+            "actionDelayUnit": "HOUR",
+            "payload": {
+                "messages": [""],  # Пустое сообщение или можно убрать
+                "fallbackMessage": "",
+                "toBeWithdrawnAfterDays": None,
+            },
+            "conditionalNode": _end(0, "HOUR"),
+            "unconditionalNode": _end(31, "DAY"),
+        }
+        log.info(f"Sequence (no messages):\n{json.dumps(sequence, indent=2, ensure_ascii=False)}")
+        return sequence
 
-    msg_1 = _message(
-        text=MSG_1, fallback=MSG_1_FB,
-        delay=3, unit="HOUR",
-        conditional_node=_end(0, "HOUR"),
-        unconditional_node=msg_2,
-    )
+    # Строим цепочку сообщений от последнего к первому
+    current_node = _end(31, "DAY")  # Конечный узел по умолчанию
+
+    # Обрабатываем сообщения в обратном порядке
+    for i in range(len(messages) - 1, -1, -1):
+        name, text, fallback, delay, unit = messages[i]
+
+        # Для последнего сообщения в цепочке
+        if i == len(messages) - 1:
+            if name == "MSG_3":
+                unconditional_node = _end(4, "DAY")
+            else:
+                unconditional_node = _end(31, "DAY")
+        else:
+            unconditional_node = current_node
+
+        current_node = _message(
+            text=text, fallback=fallback,
+            delay=delay, unit=unit,
+            conditional_node=_end(0, "HOUR"),
+            unconditional_node=unconditional_node,
+        )
+
+    # Определяем первое сообщение для connection request
+    first_msg_name, first_msg_text, first_msg_fallback, _, _ = messages[0]
 
     sequence = {
         "nodeType": "CONNECTION_REQUEST",
         "actionDelay": 0,
         "actionDelayUnit": "HOUR",
         "payload": {
-            "messages": [MSG_1],
-            "fallbackMessage": MSG_1_FB,
+            "messages": [first_msg_text] if first_msg_text else [""],
+            "fallbackMessage": first_msg_fallback if first_msg_fallback else "",
             "toBeWithdrawnAfterDays": None,
         },
-        "conditionalNode":   msg_1,
+        "conditionalNode": current_node,
         "unconditionalNode": _end(31, "DAY"),
     }
 
-    log.info(f"Sequence:\n{json.dumps(sequence, indent=2, ensure_ascii=False)}")
+    log.info(f"Sequence ({len(messages)} messages):\n{json.dumps(sequence, indent=2, ensure_ascii=False)}")
     return sequence
 
 
