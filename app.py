@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 import sys
 sys.path.append('/home/qudef/data_100/interexy-intership/heyreach-data-filtraition')
 from location_normalizer import normalize_locations_df
-from list_and_campaign_creation import run_pipeline_custom, load_linkedin_accounts
+from list_and_campaign_creation import run_pipeline_custom, load_linkedin_accounts, LINKEDIN_ACCOUNTS
 
 # ================= CONFIG =================
 st.set_page_config(page_title="🎯 Lead Filter Dashboard", layout="wide")
@@ -301,9 +301,8 @@ with st.expander("📅 Настройки Schedule", expanded=False):
     with col3:
         end_time = st.time_input("End Time", value=datetime.strptime("18:00", "%H:%M").time())
 
-accounts = load_linkedin_accounts()
-account_option_labels = [f"{acc['name']} ({acc['id']})" if acc.get('name') else str(acc['id']) for acc in accounts]
-account_label_to_id = {label: acc['id'] for label, acc in zip(account_option_labels, accounts)}
+account_option_labels = [f"{acc['name']} ({acc['id']})" if acc.get('name') else str(acc['id']) for acc in LINKEDIN_ACCOUNTS]
+account_label_to_id = {label: acc['id'] for label, acc in zip(account_option_labels, LINKEDIN_ACCOUNTS)}
 
 with st.expander("🔧 Настройки Campaign", expanded=False):
     campaign_name = st.text_input("Campaign Name", value=f"Auto Campaign — {datetime.now().strftime('%Y-%m-%d %H:%M')}")
@@ -318,7 +317,7 @@ with st.expander("🔧 Настройки Campaign", expanded=False):
         )
         selected_account_ids = [account_label_to_id[label] for label in selected_labels]
     else:
-        st.warning("⚠️ LINKEDIN_ACCOUNTS не удалось загрузить из .env или он пуст.")
+        st.warning("⚠️ LINKEDIN_ACCOUNTS не удалось загрузить из config.toml.")
         selected_account_ids = []
 
     exclude_contacted = st.checkbox("Exclude contacted from other campaigns", value=True)

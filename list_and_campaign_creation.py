@@ -22,9 +22,7 @@ import logging
 import requests
 import pandas as pd
 from datetime import datetime
-from dotenv import load_dotenv
-
-load_dotenv()
+import toml
 
 # ─────────────────────────────────────────────
 #  КОНФИГУРАЦИЯ
@@ -58,32 +56,49 @@ def parse_linkedin_accounts(accounts_raw: str) -> list[dict]:
 
 
 def load_config():
-    api_key = os.getenv("HEYREACH_API_KEY", "").strip()
-    if not api_key:
-        logging.error("❌ HEYREACH_API_KEY не найден в .env")
+    # Try secrets.toml first (for Streamlit Cloud), then config.toml
+    secrets_path = os.path.join(os.path.dirname(__file__), ".streamlit", "secrets.toml")
+    config_path = os.path.join(os.path.dirname(__file__), "config.toml")
+
+    config_file = secrets_path if os.path.exists(secrets_path) else config_path
+
+    if not os.path.exists(config_file):
+        logging.error(f"❌ TOML config не найден: {config_file}")
         sys.exit(1)
 
-    accounts_raw = os.getenv("LINKEDIN_ACCOUNTS", "").strip()
-    accounts = parse_linkedin_accounts(accounts_raw)
+    with open(config_file, "r", encoding="utf-8") as f:
+        config = toml.load(f)
+
+    api_key = config.get("heyreach_api_key", "").strip()
+    if not api_key:
+        logging.error(f"❌ heyreach_api_key не найден в {config_file}")
+        sys.exit(1)
+
+    accounts = config.get("linkedin_accounts", [])
+    if not accounts:
+        logging.error(f"❌ linkedin_accounts не найден или пуст в {config_file}")
+        sys.exit(1)
+
     account_ids = [acc["id"] for acc in accounts]
 
-    if not account_ids:
-        logging.error("❌ LINKEDIN_ACCOUNTS не найден или пуст в .env")
-        sys.exit(1)
-
-    return api_key, account_ids
+    return api_key, accounts, account_ids
 
 
 def load_linkedin_accounts() -> list[dict]:
-    accounts_raw = os.getenv("LINKEDIN_ACCOUNTS", "").strip()
+    secrets_path = os.path.join(os.path.dirname(__file__), ".streamlit", "secrets.toml")
+    config_path = os.path.join(os.path.dirname(__file__), "config.toml")
+    config_file = secrets_path if os.path.exists(secrets_path) else config_path
+
     try:
-        return parse_linkedin_accounts(accounts_raw)
-    except ValueError as e:
-        log.warning(str(e))
+        with open(config_file, "r", encoding="utf-8") as f:
+            config = toml.load(f)
+        return config.get("linkedin_accounts", [])
+    except Exception as e:
+        log.warning(f"Ошибка загрузки TOML config: {e}")
         return []
 
 
-API_KEY, ACCOUNT_IDS = load_config()
+API_KEY, LINKEDIN_ACCOUNTS, ACCOUNT_IDS = load_config()
 
 BASE_URL  = "https://api.heyreach.io/api/public"
 CSV_PATH  = "filtered_leads.csv"
