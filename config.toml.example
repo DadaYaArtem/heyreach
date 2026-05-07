@@ -1,0 +1,10 @@
+heyreach_api_key = "your_heyreach_api_key"
+geonames_username = ""
+
+[[linkedin_accounts]]
+id = 11111
+name = "John Doe"
+
+[[linkedin_accounts]]
+id = 22222
+name = "Jane Doe"

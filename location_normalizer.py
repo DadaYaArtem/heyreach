@@ -345,8 +345,9 @@ class LocationNormalizer:
         Path("normalization_stats.json").write_text(json.dumps(self.stats, indent=2), encoding="utf-8")
 
 
-def normalize_locations_df(df: pd.DataFrame, location_col: str = "lead_location", geonames_username: str = "qudef") -> pd.DataFrame:
+def normalize_locations_df(df: pd.DataFrame, location_col: str = "lead_location", geonames_username: str = "") -> pd.DataFrame:
     """Нормализует локации в DataFrame"""
+    df = df.copy()
     normalizer = LocationNormalizer(geonames_username=geonames_username)
     
     norm_fields = ["country_code", "country_name", "region", "city", "location_status"]
@@ -370,12 +371,15 @@ def normalize_locations_df(df: pd.DataFrame, location_col: str = "lead_location"
     print("\n✅ Normalization DONE!")
     print(f"📊 Stats: {normalizer.stats}")
     return df
+
+
+def main():
     parser = argparse.ArgumentParser(description="Normalize locations in HeyReach export")
     parser.add_argument("input_csv", help="Path to heyreach_export.csv")
     parser.add_argument("-o", "--output", default="heyreach_locations_normalized_alex.csv", help="Output CSV path")
     parser.add_argument("-c", "--col", default="lead_location", help="Column name containing raw locations")
     # 🔧 Исправлена опечатка: было "qude", стало "qudef"
-    parser.add_argument("-u", "--geonames-username", default="qudef", help="GeoNames API username")
+    parser.add_argument("-u", "--geonames-username", default="", help="GeoNames API username")
     args = parser.parse_args()
 
     input_path = Path(args.input_csv)

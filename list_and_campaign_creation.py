@@ -9,9 +9,8 @@ HeyReach Campaign Pipeline
   total_messages, messages_text, country_code, country_name,
   region, city, location_status
 
-.env:
-  HEYREACH_API_KEY   = ваш API ключ
-  LINKEDIN_ACCOUNTS  = [{"id":54513,"name":"Alexander Kulesh"}]
+Config:
+  .streamlit/secrets.toml or config.toml with heyreach_api_key and linkedin_accounts
 """
 
 import os
@@ -23,6 +22,13 @@ import requests
 import pandas as pd
 from datetime import datetime
 import toml
+
+
+class ConfigError(RuntimeError):
+    """Raised when HeyReach TOML configuration is missing or invalid."""
+
+
+_CONFIG_CACHE: tuple[str, list[dict], list[int]] | None = None
 
 # ─────────────────────────────────────────────
 #  КОНФИГУРАЦИЯ
@@ -63,42 +69,68 @@ def load_config():
     config_file = secrets_path if os.path.exists(secrets_path) else config_path
 
     if not os.path.exists(config_file):
-        logging.error(f"❌ TOML config не найден: {config_file}")
-        sys.exit(1)
+        raise ConfigError(f"TOML config not found: {config_file}")
 
     with open(config_file, "r", encoding="utf-8") as f:
         config = toml.load(f)
 
     api_key = config.get("heyreach_api_key", "").strip()
     if not api_key:
-        logging.error(f"❌ heyreach_api_key не найден в {config_file}")
-        sys.exit(1)
+        raise ConfigError(f"heyreach_api_key not found in {config_file}")
 
     accounts = config.get("linkedin_accounts", [])
     if not accounts:
-        logging.error(f"❌ linkedin_accounts не найден или пуст в {config_file}")
-        sys.exit(1)
+        raise ConfigError(f"linkedin_accounts not found or empty in {config_file}")
 
     account_ids = [acc["id"] for acc in accounts]
 
     return api_key, accounts, account_ids
 
 
-def load_linkedin_accounts() -> list[dict]:
+def load_optional_config() -> dict:
     secrets_path = os.path.join(os.path.dirname(__file__), ".streamlit", "secrets.toml")
     config_path = os.path.join(os.path.dirname(__file__), "config.toml")
     config_file = secrets_path if os.path.exists(secrets_path) else config_path
+    if not os.path.exists(config_file):
+        return {}
+    with open(config_file, "r", encoding="utf-8") as f:
+        return toml.load(f)
 
+
+def get_config(force_reload: bool = False) -> tuple[str, list[dict], list[int]]:
+    global _CONFIG_CACHE
+    if force_reload or _CONFIG_CACHE is None:
+        _CONFIG_CACHE = load_config()
+    return _CONFIG_CACHE
+
+
+def get_api_key() -> str:
+    return get_config()[0]
+
+
+def get_linkedin_accounts() -> list[dict]:
+    return get_config()[1]
+
+
+def get_account_ids() -> list[int]:
+    return get_config()[2]
+
+
+def get_geonames_username() -> str:
+    return str(load_optional_config().get("geonames_username", "") or "").strip()
+
+
+def load_linkedin_accounts() -> list[dict]:
     try:
-        with open(config_file, "r", encoding="utf-8") as f:
-            config = toml.load(f)
-        return config.get("linkedin_accounts", [])
+        return get_linkedin_accounts()
     except Exception as e:
-        log.warning(f"Ошибка загрузки TOML config: {e}")
+        logging.warning(f"Ошибка загрузки TOML config: {e}")
         return []
 
 
-API_KEY, LINKEDIN_ACCOUNTS, ACCOUNT_IDS = load_config()
+API_KEY = None
+LINKEDIN_ACCOUNTS: list[dict] = []
+ACCOUNT_IDS: list[int] = []
 
 BASE_URL  = "https://api.heyreach.io/api/public"
 CSV_PATH  = "filtered_leads.csv"
@@ -148,7 +180,7 @@ def check_list_details(list_id: int) -> None:
     log.info(f"  → Type: {lst_type} (должен быть USER_LIST или аналог)")
 
 def _headers() -> dict:
-    return {"X-API-KEY": API_KEY, "Content-Type": "application/json"}
+    return {"X-API-KEY": get_api_key(), "Content-Type": "application/json"}
 
 def _post(path: str, body: dict, retries: int = 3) -> dict:
     url = f"{BASE_URL}{path}"
@@ -189,6 +221,58 @@ def _get(path: str, params: dict = None) -> dict:
         log.error(f"API {r.status_code} {path}: {r.text[:800]}")
         r.raise_for_status()
     return r.json() if r.content else {}
+
+
+def _campaign_payload(raw: dict) -> dict:
+    items = raw.get("items")
+    if isinstance(items, list) and items:
+        return items[0]
+    return raw
+
+
+def _first_int(payload: dict, keys: list[str]) -> int | None:
+    for key in keys:
+        value = payload.get(key)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def get_campaign_status(campaign_id: int) -> dict:
+    raw = _get("/campaign/GetById", {"campaignId": campaign_id})
+    campaign = _campaign_payload(raw)
+    return {
+        "campaign_id": campaign.get("id") or campaign_id,
+        "name": campaign.get("name"),
+        "status": campaign.get("status"),
+        "progressStats": campaign.get("progressStats") or {},
+        "raw": raw,
+    }
+
+
+def get_campaign_stats(campaign_id: int) -> dict:
+    status_payload = get_campaign_status(campaign_id)
+    raw = status_payload["raw"]
+    campaign = _campaign_payload(raw)
+    progress = campaign.get("progressStats") or {}
+    stats_source = {
+        **campaign,
+        **progress,
+        **(campaign.get("performanceStats") or {}),
+        **(campaign.get("stats") or {}),
+    }
+
+    return {
+        "status": status_payload.get("status"),
+        "sent_count": _first_int(stats_source, ["sentCount", "sent", "totalSent", "messagesSent"]),
+        "accepted_count": _first_int(stats_source, ["acceptedCount", "accepted", "connectionsAccepted", "totalAccepted"]),
+        "replied_count": _first_int(stats_source, ["repliedCount", "replies", "replyCount", "totalReplies"]),
+        "progressStats": progress,
+        "raw": raw,
+    }
 
 
 # ─────────────────────────────────────────────
@@ -508,7 +592,7 @@ def add_leads_to_campaign_v2(campaign_id: int, leads: list[dict], batch_size: in
 
 def run_pipeline(csv_path: str = CSV_PATH, account_ids: list[int] | None = None) -> dict:
     if account_ids is None:
-        account_ids = ACCOUNT_IDS
+        account_ids = get_account_ids()
 
     log.info("=" * 60)
     log.info("HEYREACH CAMPAIGN PIPELINE STARTED")
@@ -628,9 +712,77 @@ def run_pipeline_custom(
         SCHEDULE_TIMEZONE = old_timezone
         SCHEDULE_START = old_start
         SCHEDULE_END = old_end
+
+
+def push_new_leads(campaign_id: int, csv_path: str = CSV_PATH) -> dict:
     leads = load_leads_from_csv(csv_path)
+    if not leads:
+        raise ValueError("Нет валидных лидов для добавления в кампанию")
+
     add_leads_to_campaign_v2(campaign_id, leads)
+    result = {
+        "campaignId": campaign_id,
+        "leadsCount": len(leads),
+        "csvPath": csv_path,
+        "pushedAt": datetime.now().isoformat(),
+    }
     log.info(f"✅ {len(leads)} лидов добавлено в кампанию {campaign_id}")
+    return result
+
+
+def rerun_from_snapshot(snapshot_campaign_id: int) -> dict:
+    from campaign_utils import filter_conversations_by_snapshot, parse_json_snapshot
+    from db import get_campaigns, get_conversations, record_campaign_leads, record_campaign_run
+
+    campaigns = get_campaigns()
+    matching = campaigns[campaigns["campaign_id"] == snapshot_campaign_id]
+    if matching.empty:
+        raise ValueError(f"Campaign snapshot not found: {snapshot_campaign_id}")
+
+    snapshot = matching.iloc[0]
+    filters_snapshot = parse_json_snapshot(snapshot["filters_snapshot"])
+    sequence_snapshot = parse_json_snapshot(snapshot["sequence_snapshot"])
+    senders = json.loads(snapshot["senders"])
+
+    conversations = get_conversations({"sender_ids": senders})
+    filtered = filter_conversations_by_snapshot(conversations, filters_snapshot)
+    if filtered.empty:
+        raise ValueError(f"Snapshot {snapshot_campaign_id} produced 0 leads from local DB")
+
+    tmp_path = f"rerun_snapshot_{snapshot_campaign_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    filtered.to_csv(tmp_path, index=False, encoding="utf-8-sig")
+
+    campaign_name = f"{snapshot['campaign_name']} rerun {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+    list_name = f"{snapshot['list_name']} rerun {datetime.now().strftime('%Y-%m-%d %H:%M')}"
+    try:
+        result = run_pipeline_custom(
+            csv_path=tmp_path,
+            campaign_name=campaign_name,
+            list_name=list_name,
+            msg1=sequence_snapshot.get("msg1", ""),
+            msg1_fb=sequence_snapshot.get("msg1_fb", ""),
+            msg2=sequence_snapshot.get("msg2", ""),
+            msg2_fb=sequence_snapshot.get("msg2_fb", ""),
+            msg3=sequence_snapshot.get("msg3", ""),
+            msg3_fb=sequence_snapshot.get("msg3_fb", ""),
+            timezone=sequence_snapshot.get("timezone", SCHEDULE_TIMEZONE),
+            start_time=sequence_snapshot.get("start_time", SCHEDULE_START),
+            end_time=sequence_snapshot.get("end_time", SCHEDULE_END),
+            exclude_contacted=True,
+            exclude_other_acc=False,
+            exclude_sender=False,
+            account_ids=senders,
+        )
+        record_campaign_run(result, filters_snapshot, sequence_snapshot, senders)
+        record_campaign_leads(
+            int(result["campaignId"]),
+            filtered.get("lead_linkedin_url", pd.Series(dtype=str)).dropna().astype(str).tolist(),
+            created_at=result.get("createdAt"),
+        )
+        return result
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
 
 # ─────────────────────────────────────────────
@@ -644,6 +796,8 @@ if __name__ == "__main__":
     parser.add_argument("--csv", default=CSV_PATH, help="Путь к CSV")
     parser.add_argument("--push-only", type=int, default=0, metavar="CAMPAIGN_ID",
                         help="Пушнуть лидов в активную кампанию (шаг 8)")
+    parser.add_argument("--rerun-from-snapshot", type=int, default=0, metavar="CAMPAIGN_ID",
+                        help="Создать новую кампанию из сохранённого snapshot фильтров/sequence")
     parser.add_argument("--campaign-name", default=None, help="Название кампании")
     parser.add_argument("--list-name",     default=None, help="Название списка")
     args = parser.parse_args()
@@ -653,7 +807,13 @@ if __name__ == "__main__":
     if args.list_name:
         LIST_NAME = args.list_name
 
-    if args.push_only:
-        push_new_leads(args.push_only, args.csv)
-    else:
-        run_pipeline(args.csv)
+    try:
+        if args.rerun_from_snapshot:
+            rerun_from_snapshot(args.rerun_from_snapshot)
+        elif args.push_only:
+            push_new_leads(args.push_only, args.csv)
+        else:
+            run_pipeline(args.csv)
+    except ConfigError as e:
+        log.error(f"Config error: {e}")
+        sys.exit(1)

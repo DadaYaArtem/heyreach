@@ -1,6 +1,8 @@
 venv
 .env
+config.toml
 *.csv
 *.json
+*.db
 *.pyc
 .streamlit

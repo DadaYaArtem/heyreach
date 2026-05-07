@@ -98,7 +98,8 @@ def resolve_account(accounts: List[Dict[str, Any]], selector: Optional[str]) -> 
             return acc
     
     print(f"⚠️ No account matches selector: '{selector}'")
-    print(f"💡 Available accounts: {[a.get('name') or f'id={a.get('id')}' for a in accounts]}")
+    available_accounts = [a.get("name") or f"id={a.get('id')}" for a in accounts]
+    print(f"💡 Available accounts: {available_accounts}")
     return None
 
 
